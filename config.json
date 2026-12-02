@@ -1,0 +1,17 @@
+{
+  "displayName": "Asparagine deamidation (finetune)",
+  "description": "Trains a deamidation predictor on your own measured per-site rates, with cross-validation and a held-out test set, either structure-aware (ESM2 + graph network over the 3D structure) or sequence-only (ESM2), and scores every asparagine of new molecules with the trained model.",
+  "gpuType": "T4",
+  "memory": "12Gi",
+  "cpu": 3,
+  "inputs": [
+    {"name": "modelType", "type": "dropdown", "options": ["structure-gnn", "sequence-esm"], "default": "structure-gnn", "required": true, "displayName": "Model type",
+     "descr": "structure-gnn: ESM2 plus a graph neural network over the 3D structure (needs a structure for every molecule in your CSV). sequence-esm: ESM2 embeddings only."},
+    {"name": "csvFile", "type": "file", "extension": ["csv"], "required": true, "displayName": "Training data",
+     "descr": "CSV of your own measured deamidation outcomes, one row per asparagine site: MolName, Chain (the letter of the ChainX_Seq column holding the site's sequence), ResNum (1-based into that sequence), the sequence columns ChainA_Seq..ChainF_Seq, a label column (Rate_cut_2 or Rate_cut_5, 0/1), a cluster column (win_1_cut_2_ClusterID or win_1_cut_5_ClusterID) that groups sites by molecule so no molecule straddles the cross-validation folds, and is_test (1 marks held-out test rows; at least one is required)."},
+    {"name": "structureFiles", "type": "file", "extension": ["cif", "pdb", "zip"], "list": true, "required": false, "displayName": "Structures (.cif/.pdb, or a zip of them)",
+     "descr": "Structure-aware model only: one structure per MolName in your CSV (name each file after its MolName). Chains are matched to your sequences by alignment, so the file's chain naming does not have to match anything."},
+    {"name": "labelColumn", "type": "dropdown", "options": ["2", "5"], "default": "2", "required": true, "displayName": "Label threshold",
+     "descr": "Which label column of your CSV to train against: Rate_cut_<n> with its matching win_1_cut_<n>_ClusterID grouping column."}
+  ]
+}
