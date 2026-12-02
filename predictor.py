@@ -67,8 +67,12 @@ class DeamGnnModel:
 
         df = pd.read_csv(csv_path)
         dp.check_sequences(df)
-        if sites == "csv" and "ResNum" not in df.columns:
-            raise dp.InputError("Scoring only the CSV's own sites needs a ResNum column. Choose 'Every asparagine' or add ResNum.")
+        if sites == "csv":
+            if "ResNum" not in df.columns:
+                raise dp.InputError("Scoring only the CSV's own sites needs a ResNum column. Choose 'Every asparagine' or add ResNum.")
+            blank = dp.check_csv_sites(df)  # refuses a ResNum that is not a whole number (predict.py would truncate or crash on it)
+            if blank:
+                print(f"note: {blank} row(s) have no ResNum and are not scored (sites=csv scores each row's own ResNum)", flush=True)
 
         with tempfile.TemporaryDirectory(prefix="deam-gnn-predict-") as tmp:
             work = Path(tmp)

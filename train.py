@@ -98,6 +98,10 @@ def main() -> None:
     have = dp.stage_structures(_structure_inputs(), structure_dir, require=arm == "structure-gnn")
     if arm == "structure-gnn":
         dp.require_every_structure(df, have)
+        # The trainer then drops every row whose chain or site its structure lacks, after validate_training_csv has passed on the
+        # whole CSV: resolve the rows the way it will and refuse here if that leaves a fold, a fold's training rows or the held-out
+        # rows unusable, or a chain longer than the model is sized for, instead of crashing in a later fold or after the retrain.
+        dp.check_resolved_rows(df, cutoff, arm, dp.resolve_structure_rows(df, structure_dir, label_col))
     input_csv = work / "input.csv"
     shutil.copyfile(csv_file, input_csv)
 

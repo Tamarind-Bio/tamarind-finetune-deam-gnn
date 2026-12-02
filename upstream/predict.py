@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Vendored from Shafayat115/Deam_GNN (Apache-2.0; licence in LICENSE.md) as a Tamarind-patched copy. One change, marked
-# `tamarind-finetune-deam-gnn`: --sites all resolves each row on its chain alone (see predict_gnn).
+# `tamarind-finetune-deam-gnn`: --sites all resolves each row on its chain alone, and a chain longer than the bundle's max_len is
+# refused up front (both in predict_gnn).
 """Score asparagine deamidation sites from a bundle written by either training arm.
 
 This is the `deam-gnn-inference` half of the pair. The finetune job trains on a
@@ -271,6 +272,15 @@ def predict_gnn(bundle, df, args):
     # the backbone's unused-but-saved classifier head, so recomputing it from the
     # inference set would fail load_state_dict on a shape mismatch.
     max_len = int(hp["max_len"])
+    # tamarind-finetune-deam-gnn: a resolved chain longer than max_len is tokenised at max_len + 2 and truncated while its graph keeps
+    # every residue, so the model fails on a size mismatch (GVP) or an out-of-range edge index (GAT, GIN). Say so instead.
+    from deam_port import require_chains_fit
+
+    require_chains_fit(
+        ((f"{df.loc[d['row_index'], 'MolName']} (chain {d['chain_id']})", len(d["seq"]), max_len) for d in data),
+        f"This model was trained on chains of up to {max_len} residues (the longest sequence in its training data) and its weights are "
+        "sized to that length. Remove these molecules, or retrain on data that includes sequences this long.",
+    )
     gnn = ProteinGraphDataset_v2(data, tokenizer, max_len, 0, 16, hp["top_k"], 16,
                                  kNN_radius=hp["kNN_radius"],
                                  empty_graph=hp["empty_graph"])

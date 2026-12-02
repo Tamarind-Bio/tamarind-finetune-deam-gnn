@@ -12,8 +12,9 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 import pandas as pd
@@ -84,9 +85,9 @@ def validate_training_csv(df: pd.DataFrame, cutoff: str, arm: str) -> tuple[str,
     # ResNum is the 1-based position of the site in the row's own sequence. The trainers do `int(ResNum) - 1` and use it as a window
     # centre: 0, a negative or a too-large number lands on a special or padding token (sequence model) or drops the row after the job
     # has started (structure model), a fraction is truncated, a blank crashes. None of them is a site, so none gets that far.
-    resnum = pd.to_numeric(df["ResNum"], errors="coerce")
+    resnum, whole = res_num_values(df)
     lengths = df.apply(lambda row: len(str(row[f"Chain{str(row['Chain']).strip()}_Seq"]).strip()), axis=1)
-    bad_site = ~((resnum % 1 == 0) & (resnum >= 1) & (resnum <= lengths))
+    bad_site = ~(whole & (resnum >= 1) & (resnum <= lengths))
     if bad_site.any():
         first = bad_site.idxmax()
         raise InputError(
@@ -113,11 +114,40 @@ def validate_training_csv(df: pd.DataFrame, cutoff: str, arm: str) -> tuple[str,
     folds = {int(x) for x in clusters.dropna().unique()}
     if arm == "structure-gnn":
         folds.discard(-1)
-    empty = sorted(f for f in folds if not (train & (clusters == f)).any())
-    if empty:
+    check_folds(labels, clusters, train, folds, cluster_col, label_col)
+    return label_col, cluster_col
+
+
+def res_num_values(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    """(ResNum as numbers, where it is a whole number). Blank, text, a fraction and infinity are not whole numbers.
+
+    The one definition of "a position" for training (validate_training_csv) and for scoring only the CSV's own sites
+    (check_csv_sites): the trainers and predict.py both do int(ResNum) - 1, which truncates a fraction onto another residue."""
+    resnum = pd.to_numeric(df["ResNum"], errors="coerce")
+    return resnum, resnum.notna() & (resnum % 1 == 0)
+
+
+def check_folds(
+    labels: pd.Series, clusters: pd.Series, train: pd.Series, folds: set[int], cluster_col: str, label_col: str,
+    usable: pd.Series | None = None, dropped: str = "",
+) -> None:
+    """What every cross-validation fold needs, over the rows a trainer will actually use.
+
+    `usable` is None for the CSV as submitted. The structure trainer then drops every row whose chain does not align to a structure
+    chain or whose ResNum the structure does not model, AFTER these checks would have passed, so check_resolved_rows calls this again
+    with `usable` = the rows that survive and `dropped` describing the ones that did not: an empty validation fold divides by zero
+    and a one-class training set builds a one-element loss-weight tensor for a two-class loss, both only when that fold is reached."""
+    live = train if usable is None else train & usable
+    empty = sorted(f for f in folds if not (live & (clusters == f)).any())
+    if empty and usable is None:
         raise InputError(
             f"'{cluster_col}' value(s) {empty[:10]} appear only on is_test = 1 rows, so their cross-validation fold would have no "
             "training rows to validate on. Give held-out rows a cluster id that some training rows share, or leave it blank."
+        )
+    if empty:
+        raise InputError(
+            f"'{cluster_col}' value(s) {empty[:10]} would have no rows to validate on once the rows without a usable structure site "
+            f"are left out: {dropped}"
         )
     if len(folds) < 2:
         raise InputError(
@@ -128,14 +158,96 @@ def validate_training_csv(df: pd.DataFrame, cutoff: str, arm: str) -> tuple[str,
     # (compute_class_weight over [0, 1]) raise on one class and the structure model builds a one-class weight tensor for a two-class
     # loss, both only once the fold is reached. NaN cluster ids count as outside every fold, as in the trainers' `!=` filter.
     for fold in sorted(folds):
-        remaining = labels[train & (clusters != fold)]
+        remaining = labels[live & (clusters != fold)]
         if remaining.nunique() < 2:
             raise InputError(
-                f"Cross-validation fold {fold} would train on a single class: with '{cluster_col}' = {fold} held out, the remaining "
-                f"training rows have only these '{label_col}' values: {sorted({int(v) for v in remaining})}. Both classes (0 and 1) "
-                "must remain in the training rows of every fold, so spread the 0 and 1 labels across the folds."
+                f"Cross-validation fold {fold} would train on a single class{'' if usable is None else ' once the rows without a usable structure site are left out'}: "
+                f"with '{cluster_col}' = {fold} held out, the remaining training rows have only these '{label_col}' values: "
+                f"{sorted({int(v) for v in remaining})}. Both classes (0 and 1) must remain in the training rows of every fold, "
+                f"so spread the 0 and 1 labels across the folds.{'' if usable is None else ' ' + dropped}"
             )
-    return label_col, cluster_col
+
+
+def check_csv_sites(df: pd.DataFrame) -> int:
+    """sites=csv scores each row's own ResNum, so a ResNum must be a whole number: predict.py does int(ResNum) - 1, which turns 2.9
+    into residue 2 and fails on text. Returns the number of rows with a blank ResNum, which are not scored (the caller says so).
+
+    A whole number outside the row's sequence, or not modelled in the structure, is not refused: predict.py skips that site with a
+    printed warning, as the built-in does, and the other rows are still scored."""
+    _, whole = res_num_values(df)
+    given = df["ResNum"].notna()
+    bad = given & ~whole
+    if bad.any():
+        first = bad.idxmax()
+        raise InputError(
+            f"{int(bad.sum())} row(s) have a ResNum that is not a whole number: CSV line {first + 2} has ResNum="
+            f"{df.at[first, 'ResNum']!r}. Scoring only the CSV's own sites reads ResNum as the 1-based position of the residue in "
+            "that row's sequence, so it has to be a whole number (leave it blank to skip a row, or choose 'Every asparagine')."
+        )
+    return int((~given).sum())
+
+
+def require_chains_fit(chains: Iterable[tuple[str, int, int]], explain: str) -> None:
+    """Refuse a structure chain with more residues than the model's token length `max_len` allows.
+
+    `chains` is (what to call it, residues modelled in the structure, longest the model can take). ProteinGraphDataset_v2 tokenises
+    the chain at max_len + 2 tokens and truncates, but builds the graph from every modelled residue, so the node features and the
+    embeddings disagree: GVP fails on a size mismatch and GAT and GIN on an out-of-range edge index, mid-training or mid-scoring.
+    One rule for both sides: training (max_len is the longest declared sequence) and serving (max_len is saved in the bundle)."""
+    over = [(name, length, limit) for name, length, limit in chains if length > limit]
+    if over:
+        shown = "; ".join(f"{name} has {length} residues (limit {limit})" for name, length, limit in over[:5])
+        raise InputError(
+            f"{len(over)} structure chain(s) are longer than the structure-aware model can take: {shown}{' ...' if len(over) > 5 else ''}. "
+            f"{explain}"
+        )
+
+
+def resolve_structure_rows(df: pd.DataFrame, structure_dir: str | Path, label_col: str) -> dict:
+    """{CSV row index: residues of the structure chain} for every row the structure trainer will keep.
+
+    Runs the trainer's own loader (Deamid_GNN.process_seq_structure_data_deamid with its defaults) once over the whole CSV. The
+    loader decides each row on its own (structure file, chain alignment, is ResNum modelled), so this is the set of rows every
+    fold, the retrain and the test evaluation will use, whichever way the rows are split. The loader prints a warning per row it drops."""
+    if str(UPSTREAM) not in sys.path:
+        sys.path.insert(0, str(UPSTREAM))
+    import Deamid_GNN as trainer
+    from LM_GNN_utils.io_contract import ensure_sequence_column
+
+    data, _ = trainer.process_seq_structure_data_deamid(ensure_sequence_column(df), str(structure_dir), label_col)
+    return {d["row_index"]: len(d["seq"]) for d in data}
+
+
+def check_resolved_rows(df: pd.DataFrame, cutoff: str, arm: str, resolved: Mapping) -> None:
+    """The structure arm trains on the rows whose structure resolves (`resolved`, from resolve_structure_rows), not on the CSV:
+    refuse before training when that leaves a fold, the training rows of a fold, or the held-out rows unusable, or when a chain is
+    longer than the token length the trainer sizes the model with. validate_training_csv has already passed on the whole CSV."""
+    label_col, cluster_col = label_columns(cutoff)
+    labels = pd.to_numeric(df[label_col], errors="coerce")
+    clusters = pd.to_numeric(df[cluster_col], errors="coerce")
+    train, test = df["is_test"] == 0, df["is_test"] == 1
+    usable = pd.Series(df.index.isin(list(resolved)), index=df.index)
+    left_out = df.index[~usable]
+    dropped = (
+        f"{len(left_out)} of {len(df)} CSV row(s) have a chain that does not align to a chain of the structure or a ResNum the structure "
+        f"does not model (CSV line {int(left_out[0]) + 2}, MolName {df.at[left_out[0], 'MolName']!r}, is the first); see the warnings above."
+        if len(left_out) else ""
+    )
+    if not (test & usable).any():
+        raise InputError(f"None of the is_test = 1 rows has a usable structure site, so there is nothing to evaluate the model on: {dropped}")
+    folds = {int(x) for x in clusters.dropna().unique()}
+    if arm == "structure-gnn":
+        folds.discard(-1)
+    check_folds(labels, clusters, train, folds, cluster_col, label_col, usable=usable, dropped=dropped)
+    # The trainer sizes every fold at the longest declared sequence of the training rows, and the retrain and test evaluation at the
+    # longest of all rows (Deamid_GNN.py: max_len = max(len(Sequence)) over train_df + val_df, then over all_train_df + test_df).
+    declared = df.apply(lambda row: len(str(row[f"Chain{str(row['Chain']).strip()}_Seq"]).strip()), axis=1)
+    longest_train, longest_all = int(declared[train].max()), int(declared.max())
+    require_chains_fit(
+        ((f"{df.at[i, 'MolName']} (CSV line {int(i) + 2})", length, longest_train if train[i] else longest_all) for i, length in resolved.items()),
+        "The graph model tokenises each chain at the length of the longest sequence in your CSV, so a structure that models more residues "
+        "than the CSV sequence it was matched to crashes training. Give the CSV the full chain sequence, or trim the structure.",
+    )
 
 
 # ------------------------------------------------------------------------------------------------ structures

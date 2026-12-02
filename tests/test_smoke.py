@@ -130,13 +130,16 @@ def _train_and_serve(env, monkeypatch, model_type: str, extra: dict[str, str]):
         scoring = env / "scoring.csv"
         scoring.write_text("MolName,Chain,ChainA_Seq\n" + "".join(f"{name},A,{seq}\n" for name, seq in _sequences().items()))
         cases.append(("all", scoring, _structures_zip(env / "trimmed.zip", {"m1": (1, 2, 3, 4, 5)}), 3 * len(MOLECULES) - 1))
-    for n, (sites, table, structures, expected_rows) in enumerate(cases):
-        preds = env / f"preds_{sites}_{n}.csv"
+    def predict(sites, table, structures, preds):
         cmd = [sys.executable, "-m", "tamarind.finetune", "predict", "--predictor", "predictor.py:DeamGnnModel", "--weights", str(weights),
                "--input", f"csvFile={table}", "--input", f"sites={sites}", "--out", str(preds)]
         if model_type == "structure-gnn":
             cmd += ["--input", f"structureFiles={structures}"]
-        done = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, check=False)
+        return subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, check=False)
+
+    for n, (sites, table, structures, expected_rows) in enumerate(cases):
+        preds = env / f"preds_{sites}_{n}.csv"
+        done = predict(sites, table, structures, preds)
         assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
         rows = list(csv.DictReader(preds.open()))
         assert len(rows) == expected_rows, (sites, table.name, len(rows))
@@ -145,6 +148,21 @@ def _train_and_serve(env, monkeypatch, model_type: str, extra: dict[str, str]):
         if table.name == "scoring.csv":
             assert {int(r["ResNum"]) for r in rows if r["MolName"] == "m1"} == {13, 22}
         out[n] = preds
+
+    # Refusals at serving time, against the bundle just trained. (1) sites=csv reads ResNum as a position: 2.5 would score residue 2.
+    fractional = env / "fractional.csv"
+    fractional.write_text("MolName,Chain,ChainA_Seq,ResNum\n" + "".join(f"{name},A,{seq},{N_SITES[0] + 0.5}\n" for name, seq in _sequences().items()))
+    done = predict("csv", fractional, env / "structures.zip", env / "preds_fractional.csv")
+    assert done.returncode != 0 and "ResNum that is not a whole number" in done.stdout + done.stderr, done.stdout[-1500:] + done.stderr[-1500:]
+    if model_type == "structure-gnn":
+        # (2) a chain longer than the longest training sequence (30 residues) cannot go through a graph model sized to it
+        long_seq = _sequences()["m1"] + "ACDEFGHIKLMNPQR"
+        longer = env / "longer.csv"
+        longer.write_text(f"MolName,Chain,ChainA_Seq\nlong1,A,{long_seq}\n")
+        with zipfile.ZipFile(env / "longer.zip", "w") as archive:
+            archive.writestr("long1.pdb", _helix_pdb(long_seq))
+        done = predict("all", longer, env / "longer.zip", env / "preds_longer.csv")
+        assert done.returncode != 0 and "long1 (chain A) has 45 residues (limit 30)" in done.stdout + done.stderr, done.stdout[-1500:] + done.stderr[-1500:]
 
     check = subprocess.run(
         [sys.executable, "dev/check_conformance.py", str(run_dir), "--objective", "cv/val_f1_mean:max", "--require-file", "tamarind_sidecar.json",
@@ -167,6 +185,21 @@ def test_sequence_only_arm_mlp(env, monkeypatch):
 def test_sequence_only_arm_xgboost(env, monkeypatch):
     monkeypatch.delenv("structureFiles")
     _train_and_serve(env, monkeypatch, "sequence-esm", {"classifier": "xgboost", "epochs": "3"})
+
+
+def test_structure_arm_refuses_when_structures_leave_a_fold_empty(env, monkeypatch):
+    # m5 and m6 are all of fold 2. Their structures leave out every asparagine, so the loader drops all six rows after the CSV
+    # checks have passed; the trainer would reach fold 2 and divide by zero (and fold 0 and 1 would have trained for nothing).
+    unmodelled = {name: N_SITES for name in ("m5", "m6")}
+    monkeypatch.setenv("structureFiles", str(_structures_zip(env / "gapped.zip", unmodelled)))
+    for key, value in {"modelType": "structure-gnn", "epochs": "2", "windowSize": "1", "gnnArchitecture": "GVP"}.items():
+        monkeypatch.setenv(key, value)
+    import deam_port as dp
+    import train
+
+    with pytest.raises(dp.InputError, match="would have no rows to validate on once the rows without a usable structure site"):
+        train.main()
+    assert not (env / "run" / "checkpoints.jsonl").exists()
 
 
 def test_input_checks_refuse_what_the_built_in_refuses(tmp_path):
@@ -197,6 +230,33 @@ def test_input_checks_refuse_what_the_built_in_refuses(tmp_path):
             dp.validate_training_csv(frame, "2", "structure-gnn")
     with pytest.raises(dp.InputError, match="Label threshold"):
         dp.parse_cutoff("3")
+    # sites=csv (serving) reads ResNum as a position: a fraction would be truncated onto another residue, text crashes predict.py
+    for value in (2.5, "x", float("inf")):
+        with pytest.raises(dp.InputError, match="not a whole number"):
+            dp.check_csv_sites(good.assign(ResNum=value))
+    assert dp.check_csv_sites(good) == 0
+    assert dp.check_csv_sites(good.assign(ResNum=[float("nan")] + [4] * 23)) == 1  # a blank row is counted, not refused
+    assert dp.check_csv_sites(good.assign(ResNum=[0, -3, 31] + [4] * 21)) == 0  # outside the sequence: predict.py skips it with a warning
+    # the structure arm trains on the rows whose structure resolves: {row index: residues modelled}. m5 and m6 are fold 2 (rows 12-17),
+    # m7 and m8 the test rows (18-23); every declared sequence is 30 residues
+    every = {i: 30 for i in good.index}
+    dp.check_resolved_rows(good, "2", "structure-gnn", every)
+    class_1_only_in_m1_m3 = good.assign(Rate_cut_2=good["MolName"].isin(["m1", "m3"]).astype(int))
+    dp.validate_training_csv(class_1_only_in_m1_m3, "2", "structure-gnn")  # passes on the CSV as submitted ...
+    longer_test_sequence = good.assign(ChainA_Seq=good["ChainA_Seq"].where(good["MolName"] != "m7", good["ChainA_Seq"] + "AAAAA"))
+    for frame, resolved, message in [
+        # ... and fails once m1's rows are dropped: fold 1 then trains on class 0 only
+        (class_1_only_in_m1_m3, {i: n for i, n in every.items() if i > 2}, "fold 1 would train on a single class once the rows without"),
+        (good, {i: n for i, n in every.items() if not 12 <= i <= 17}, "would have no rows to validate on.*6 of 24 CSV row.*CSV line 14, MolName 'm5'"),
+        (good, {i: n for i, n in every.items() if i < 18}, "None of the is_test = 1 rows has a usable structure site"),
+        (good, {**every, 0: 31}, r"m1 \(CSV line 2\) has 31 residues \(limit 30\)"),
+        # a training row is limited by the longest training sequence (30), a test row by the longest of all (35, m7's)
+        (longer_test_sequence, {**every, 0: 31}, r"has 31 residues \(limit 30\)"),
+        (longer_test_sequence, {**every, 18: 36}, r"m7 \(CSV line 20\) has 36 residues \(limit 35\)"),
+    ]:
+        with pytest.raises(dp.InputError, match=message):
+            dp.check_resolved_rows(frame, "2", "structure-gnn", resolved)
+    dp.check_resolved_rows(longer_test_sequence, "2", "structure-gnn", {**every, 18: 35})
     one_molecule = good[good["MolName"] == "m1"]
     for have, frame, message in [
         ({"m1": {"m1"}}, good, "No structure was uploaded"),
