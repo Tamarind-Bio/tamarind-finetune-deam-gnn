@@ -81,6 +81,19 @@ def validate_training_csv(df: pd.DataFrame, cutoff: str, arm: str) -> tuple[str,
             f"'{label_col}' holds the 0/1 label, '{cluster_col}' assigns each site to a cross-validation fold, "
             "and 'is_test' (0/1) marks the held-out test rows."
         )
+    # ResNum is the 1-based position of the site in the row's own sequence. The trainers do `int(ResNum) - 1` and use it as a window
+    # centre: 0, a negative or a too-large number lands on a special or padding token (sequence model) or drops the row after the job
+    # has started (structure model), a fraction is truncated, a blank crashes. None of them is a site, so none gets that far.
+    resnum = pd.to_numeric(df["ResNum"], errors="coerce")
+    lengths = df.apply(lambda row: len(str(row[f"Chain{str(row['Chain']).strip()}_Seq"]).strip()), axis=1)
+    bad_site = ~((resnum % 1 == 0) & (resnum >= 1) & (resnum <= lengths))
+    if bad_site.any():
+        first = bad_site.idxmax()
+        raise InputError(
+            f"{int(bad_site.sum())} row(s) have a ResNum that is not a position in their sequence: CSV line {first + 2} has "
+            f"ResNum={df.at[first, 'ResNum']!r} for a sequence of {lengths[first]} residues. ResNum is the 1-based position of the "
+            "asparagine in the sequence column that Chain selects: a whole number from 1 to the sequence length."
+        )
     is_test = pd.to_numeric(df["is_test"], errors="coerce")
     if is_test.isna().any() or not is_test.isin([0, 1]).all():
         raise InputError("Every 'is_test' value must be 0 (training) or 1 (held out); any other value would leave that row in neither set.")
@@ -111,6 +124,17 @@ def validate_training_csv(df: pd.DataFrame, cutoff: str, arm: str) -> tuple[str,
             f"Cross-validation needs at least two distinct '{cluster_col}' values (found {len(folds)}). "
             "Group sites by molecule so that no molecule appears in more than one fold."
         )
+    # Each fold trains on every training row outside it, and both classes must be there: the sequence model's class weights
+    # (compute_class_weight over [0, 1]) raise on one class and the structure model builds a one-class weight tensor for a two-class
+    # loss, both only once the fold is reached. NaN cluster ids count as outside every fold, as in the trainers' `!=` filter.
+    for fold in sorted(folds):
+        remaining = labels[train & (clusters != fold)]
+        if remaining.nunique() < 2:
+            raise InputError(
+                f"Cross-validation fold {fold} would train on a single class: with '{cluster_col}' = {fold} held out, the remaining "
+                f"training rows have only these '{label_col}' values: {sorted({int(v) for v in remaining})}. Both classes (0 and 1) "
+                "must remain in the training rows of every fold, so spread the 0 and 1 labels across the folds."
+            )
     return label_col, cluster_col
 
 
@@ -136,11 +160,12 @@ def file_paths(value) -> list[Path]:
     return out
 
 
-def stage_structures(files: Iterable[Path], dest: Path, require: bool) -> set[str]:
+def stage_structures(files: Iterable[Path], dest: Path, require: bool) -> dict[str, set[str]]:
     """Stage structure uploads flat under `dest` (zips unpacked path-safely, one folder level flattened), or clear it.
 
     Cleared for every run, as the built-in does; `require` is set when the run cannot work without them.
-    Returns the normalised MolName keys that have a structure.
+    Returns {normalised MolName key: the file stems (extension dropped) that map to it}. The built-in returned the keys only; the
+    stems are what lets require_every_structure see two different files claim one key.
     """
     shutil.rmtree(dest, ignore_errors=True)
     files = list(files)
@@ -150,7 +175,7 @@ def stage_structures(files: Iterable[Path], dest: Path, require: bool) -> set[st
                 "The structure-aware model needs a structure for every molecule in your CSV. "
                 "Upload .cif/.pdb files (or a zip of them), or choose the sequence-only model."
             )
-        return set()
+        return {}
     dest.mkdir(parents=True)
     for path in files:
         if path.suffix.lower() == ".zip":
@@ -167,16 +192,36 @@ def stage_structures(files: Iterable[Path], dest: Path, require: bool) -> set[st
     found = [f for f in os.listdir(dest) if f.lower().endswith(STRUCTURE_EXTS)]
     if not found:
         raise InputError("No .cif or .pdb structures were found in the uploaded structure files.")
-    return {mol_key(os.path.splitext(f)[0]) for f in found}
+    have: dict[str, set[str]] = {}
+    for name in found:
+        stem = os.path.splitext(name)[0]
+        have.setdefault(mol_key(stem), set()).add(stem)
+    return have
 
 
-def require_every_structure(df: pd.DataFrame, have: set[str]) -> None:
-    """The loader drops a row whose molecule has no structure without an error: refuse a partial upload instead."""
+def require_every_structure(df: pd.DataFrame, have: dict[str, set[str]]) -> None:
+    """The loader drops a row whose molecule has no structure without an error: refuse a partial upload instead.
+
+    Also refuses a molecule key that two differently named files claim (mAb_1.cif and mAb_2.cif both map to "mAb"): the loader
+    hands the alphabetically first file to every molecule with that key, so the others silently train and score on the wrong
+    coordinates. One file per key stays as it was (one structure may serve the variants mAb_1, mAb_2 of its parent mAb), and so does
+    one stem in several formats (mAb.cif next to mAb.pdb: .cif is preferred).
+    """
     missing = sorted({str(m) for m in df["MolName"] if mol_key(m) not in have})
     if missing:
         raise InputError(
             f"No structure was uploaded for {len(missing)} molecule(s): {', '.join(missing[:10])}{' ...' if len(missing) > 10 else ''}. "
             "Name each file after its MolName (e.g. mAb1.cif for MolName mAb1)."
+        )
+    used = {mol_key(m) for m in df["MolName"]}
+    clashes = sorted((key, sorted(stems)) for key, stems in have.items() if key in used and len(stems) > 1)
+    if clashes:
+        shown = "; ".join(f"'{key}' <- {', '.join(stems)}" for key, stems in clashes[:5])
+        raise InputError(
+            f"{len(clashes)} molecule key(s) are claimed by more than one structure file: {shown}{' ...' if len(clashes) > 5 else ''}. "
+            "A MolName is matched to a file by its key: everything from the first underscore on and every hyphen are dropped, so "
+            "which file a molecule would get depends on file-name order. Rename the files so that each key belongs to one file "
+            "(for example mAb_1.cif and mAb_2.cif -> MolNames and files mAb1 and mAb2)."
         )
 
 

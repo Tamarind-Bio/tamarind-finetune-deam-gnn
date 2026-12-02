@@ -45,10 +45,13 @@ def _sequences() -> dict[str, str]:
     return seqs
 
 
-def _helix_pdb(seq: str) -> str:
-    """Backbone atoms (N, CA, C, O) of an ideal alpha helix: 2.3 A radius, 1.5 A rise, 100 degrees per residue."""
+def _helix_pdb(seq: str, unmodelled: tuple[int, ...] = ()) -> str:
+    """Backbone atoms (N, CA, C, O) of an ideal alpha helix: 2.3 A radius, 1.5 A rise, 100 degrees per residue.
+    `unmodelled`: 1-based residues left out of the file, as an unresolved loop or terminus is."""
     lines, serial = [], 1
     for i, aa in enumerate(seq, start=1):
+        if i in unmodelled:
+            continue
         angle = math.radians(100 * i)
         cx, cy, cz = 2.3 * math.cos(angle), 2.3 * math.sin(angle), 1.5 * i
         for atom, (dx, dy, dz) in (("N", (-1.2, 0.3, -0.4)), ("CA", (0, 0, 0)), ("C", (1.2, 0.5, 0.3)), ("O", (1.9, 1.5, 0.4))):
@@ -70,10 +73,10 @@ def _training_csv(path: Path) -> Path:
     return path
 
 
-def _structures_zip(path: Path) -> Path:
+def _structures_zip(path: Path, unmodelled: dict[str, tuple[int, ...]] | None = None) -> Path:
     with zipfile.ZipFile(path, "w") as archive:
         for name, seq in _sequences().items():
-            archive.writestr(f"structures/{name}.pdb", _helix_pdb(seq))
+            archive.writestr(f"structures/{name}.pdb", _helix_pdb(seq, (unmodelled or {}).get(name, ())))
     return path
 
 
@@ -118,24 +121,34 @@ def _train_and_serve(env, monkeypatch, model_type: str, extra: dict[str, str]):
     assert sidecar["modelType"] == model_type and sidecar["bundleFormatVersion"] == 2
 
     out = {}
-    # one CSV row per site: "all" scores every asparagine of each row's sequence (3 each), "csv" only the row's own ResNum
-    for sites, expected_rows in (("all", 3 * 3 * len(MOLECULES)), ("csv", 3 * len(MOLECULES))):
-        preds = env / f"preds_{sites}.csv"
+    # (sites, CSV, structures, expected rows). One CSV row per site: "all" scores every asparagine of each row's sequence (3 each),
+    # "csv" only the row's own ResNum. The last case is all-site scoring of a CSV with no ResNum against a structure that does not
+    # model m1's first asparagine (residues 1-5 unresolved): m1 keeps its other two sites, and a missing site never drops a molecule.
+    cases = [("all", env / "train.csv", env / "structures.zip", 3 * 3 * len(MOLECULES)),
+             ("csv", env / "train.csv", env / "structures.zip", 3 * len(MOLECULES))]
+    if model_type == "structure-gnn":
+        scoring = env / "scoring.csv"
+        scoring.write_text("MolName,Chain,ChainA_Seq\n" + "".join(f"{name},A,{seq}\n" for name, seq in _sequences().items()))
+        cases.append(("all", scoring, _structures_zip(env / "trimmed.zip", {"m1": (1, 2, 3, 4, 5)}), 3 * len(MOLECULES) - 1))
+    for n, (sites, table, structures, expected_rows) in enumerate(cases):
+        preds = env / f"preds_{sites}_{n}.csv"
         cmd = [sys.executable, "-m", "tamarind.finetune", "predict", "--predictor", "predictor.py:DeamGnnModel", "--weights", str(weights),
-               "--input", f"csvFile={env / 'train.csv'}", "--input", f"sites={sites}", "--out", str(preds)]
+               "--input", f"csvFile={table}", "--input", f"sites={sites}", "--out", str(preds)]
         if model_type == "structure-gnn":
-            cmd += ["--input", f"structureFiles={env / 'structures.zip'}"]
+            cmd += ["--input", f"structureFiles={structures}"]
         done = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, check=False)
         assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
         rows = list(csv.DictReader(preds.open()))
-        assert len(rows) == expected_rows
+        assert len(rows) == expected_rows, (sites, table.name, len(rows))
         assert all(0.0 <= float(r["prob_deamidation"]) <= 1.0 and r["predicted_class"] in ("0", "1") for r in rows)
         assert {r["Residue"] for r in rows} == {"N"} and {int(r["ResNum"]) for r in rows} == set(N_SITES)
-        out[sites] = preds
+        if table.name == "scoring.csv":
+            assert {int(r["ResNum"]) for r in rows if r["MolName"] == "m1"} == {13, 22}
+        out[n] = preds
 
     check = subprocess.run(
         [sys.executable, "dev/check_conformance.py", str(run_dir), "--objective", "cv/val_f1_mean:max", "--require-file", "tamarind_sidecar.json",
-         "--require-file", "model.pt", "--source", "train.py", "predictor.py", "--predictions", str(out["all"]),
+         "--require-file", "model.pt", "--source", "train.py", "predictor.py", "--predictions", str(out[0]),
          "--columns", "prob_deamidation,predicted_class"],
         capture_output=True, text=True, cwd=ROOT, check=False,
     )
@@ -170,17 +183,44 @@ def test_input_checks_refuse_what_the_built_in_refuses(tmp_path):
         (good.assign(win_1_cut_2_ClusterID=0), "at least two distinct"),
         (good.assign(Rate_cut_2=2), "must be 0 or 1"),
         (good.assign(Chain="B"), "no sequence"),
+        # ResNum must be a whole position inside the row's own 30-residue sequence
+        (good.assign(ResNum=0), "not a position in their sequence"),
+        (good.assign(ResNum=-4), "not a position in their sequence"),
+        (good.assign(ResNum=31), "not a position in their sequence"),
+        (good.assign(ResNum=4.5), "not a position in their sequence"),
+        (good.assign(ResNum=float("nan")), "not a position in their sequence"),
+        (good.assign(ResNum="x"), "not a position in their sequence"),
+        # fold 0 holds every class-1 row, so the other folds' training rows are all class 0 when it is held out
+        (good.assign(Rate_cut_2=(good["win_1_cut_2_ClusterID"] == 0).astype(int)), "would train on a single class"),
     ]:
         with pytest.raises(dp.InputError, match=message):
             dp.validate_training_csv(frame, "2", "structure-gnn")
     with pytest.raises(dp.InputError, match="Label threshold"):
         dp.parse_cutoff("3")
-    with pytest.raises(dp.InputError, match="No structure was uploaded"):
-        dp.require_every_structure(good, {"m1"})
+    one_molecule = good[good["MolName"] == "m1"]
+    for have, frame, message in [
+        ({"m1": {"m1"}}, good, "No structure was uploaded"),
+        ({"m1": {"m1_a", "m1_b"}}, one_molecule, "claimed by more than one structure file: 'm1' <- m1_a, m1_b"),
+        ({"m1": {"m1"}, "m2": {"m2", "m2_b"}, **{k: {k} for k in MOLECULES[2:]}}, good, "claimed by more than one"),
+    ]:
+        with pytest.raises(dp.InputError, match=message):
+            dp.require_every_structure(frame, have)
+    dp.require_every_structure(one_molecule, {"m1": {"m1"}})  # one file per key passes, however many variants it serves
+    dp.require_every_structure(one_molecule.assign(MolName="m1_variant"), {"m1": {"m1"}})
+    dp.require_every_structure(one_molecule, {"m1": {"m1"}, "other_unused": {"x", "y"}})  # a clash among files no row uses is not one
     # a zip member never decides where its file lands
     evil = tmp_path / "evil.zip"
     with zipfile.ZipFile(evil, "w") as archive:
         archive.writestr("../../escape.pdb", _helix_pdb("ACDEFGH"))
         archive.writestr("ok/m1.pdb", io.StringIO(_helix_pdb("ACDEFGH")).read())
     have = dp.stage_structures([evil], tmp_path / "structs", require=True)
-    assert have == {"m1", "escape"} and not (tmp_path.parent / "escape.pdb").exists()
+    assert have == {"m1": {"m1"}, "escape": {"escape"}} and not (tmp_path.parent / "escape.pdb").exists()
+    # two differently named files for one key are visible to the check: m1_a.pdb and m1_b.pdb both map to "m1"
+    pair = tmp_path / "pair.zip"
+    with zipfile.ZipFile(pair, "w") as archive:
+        archive.writestr("m1_a.pdb", _helix_pdb("ACDEFGH"))
+        archive.writestr("m1_b.cif", _helix_pdb("ACDEFGH"))
+    clash = dp.stage_structures([pair], tmp_path / "pair", require=True)
+    assert clash == {"m1": {"m1_a", "m1_b"}}
+    with pytest.raises(dp.InputError, match="claimed by more than one"):
+        dp.require_every_structure(one_molecule, clash)

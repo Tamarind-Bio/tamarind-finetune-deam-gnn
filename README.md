@@ -27,7 +27,8 @@ per `MolName`, named after it, or a zip of them). The CSV has one row per aspara
 
 `labelColumn` picks which `Rate_cut_<n>` and `win_1_cut_<n>_ClusterID` pair is used. Every check of the built-in tool is kept and
 refuses with a message before any GPU time is spent (columns, 0/1 labels, folds that have training rows, a structure for every
-molecule).
+molecule), and this tool adds three (see Differences): every `ResNum` is a position inside its sequence, both classes remain in the
+training rows of every fold, and no two differently named structure files share one molecule key.
 
 ## Settings
 
@@ -68,13 +69,25 @@ dictionary loaded with `weights_only=False`: only serve models you trained.
 
 ## Differences from the built-in Tamarind tool
 
-Only changes the platform forces, or that tracking needs:
+Changes the platform forces, that tracking needs, and the input checks and the all-site fix listed last:
 
 - The built-in setting `task` is called **`modelType`**: the platform reserves `task` for tools that have a predictor.
 - Hyperparameters that apply to one model type only (`gnnArchitecture`, `classifier`) are always shown; the built-in form hid them.
 - Public image: `nvidia/cuda` base, the upstream conda environment, ESM-2 8M from the public Hugging Face repo at a pinned revision
   (the built-in baked it the same way). Nothing is fetched at run time.
-- The two trainers carry tracking calls (`# tamarind-hook` in `upstream/`), nothing else changed.
+- The two trainers carry tracking calls (`# tamarind-hook` in `upstream/`). The only other change in `upstream/` is
+  `process_seq_structure_data_deamid(site_col=None)` (default unchanged, so training is untouched), which `predict.py` uses for
+  `sites=all`: the built-in resolved each row against a placeholder site (the first asparagine, or the CSV's own `ResNum`) and dropped
+  the whole molecule when that one site was not in the structure, losing its other asparagines; now only the unmodelled site is skipped.
+- Three input checks the built-in does not have, each refusing before training what would otherwise fail later or train on wrong data:
+  (1) every `ResNum` is a whole number from 1 to the length of its row's sequence (the built-in's sequence model read 0, a negative or a
+  too-large number as a special or padding token, its structure model dropped such rows after the job had started, a blank crashed);
+  (2) with any one fold held out, the other training rows hold both classes (the built-in's mlp and structure models crashed at that
+  fold; its xgboost model trained a constant predictor and reported it); (3) no two differently named structure files share a molecule
+  key (a MolName is matched to a file after dropping everything from its first underscore and every hyphen, and the built-in gave the
+  alphabetically first of the files to every molecule with that key). One file for a key, serving several variants of one parent
+  (`mAb.cif` for `mAb_1`, `mAb_2`), is still accepted as in the built-in. A fold whose validation rows hold one class still runs
+  (its ROC AUC is NaN, as in the built-in).
 - One checkpoint at the end holds the bundle (`model.pt`) and `tamarind_sidecar.json`. The built-in's empty `results/` folder is not produced.
 - Column pickers become plain inputs; the structure upload is a list of `.cif`/`.pdb`/`.zip` (no folder upload).
 - `timeout_hours` is 16, the platform default the built-in ran under. T4 / 12 Gi as the built-in; the built-in's out-of-memory retry
@@ -87,12 +100,16 @@ Only changes the platform forces, or that tracking needs:
 - The shipped model is never validated (the retrain has no validation set), and the bundle is written before the test evaluation.
 - Epochs restart at 1 in every fold, and the number of retrain epochs is the rounded mean of the folds' best epochs.
 - `Deamid_GNN.py` ends with a large commented-out block.
+- A `ResNum` that is an in-range residue but not an asparagine is accepted: upstream keeps such rows with a printed warning (the
+  shipped example data has none at its sites), so the check cannot require an asparagine.
+- A MolName pairs with a structure by its key (everything from the first underscore on and every hyphen dropped), so one structure
+  serves all variants of a parent; the matching rule is the built-in's (`normalize_name`) and is unchanged, only a clash is refused.
 
 ## Upstream and licences
 
 Upstream code: [Shafayat115/Deam_GNN](https://github.com/Shafayat115/Deam_GNN), Apache-2.0 (`upstream/LICENSE.md`); `upstream/` is
 Tamarind's patched copy of it (bundle persistence, chain resolution by alignment, the I/O contract), vendored unchanged apart from the
-tracking calls. Weights: ESM-2 8M, Hugging Face `facebook/esm2_t6_8M_UR50D` (now `biohub/esm2_t6_8M_UR50D`) @
+tracking calls and the `site_col=None` change described under Differences. Weights: ESM-2 8M, Hugging Face `facebook/esm2_t6_8M_UR50D` (now `biohub/esm2_t6_8M_UR50D`) @
 `c731040fcd8d73dceaa04b0a8e6329b345b0f5df`, licence MIT (Hugging Face model tag).
 
 ## Develop locally (CPU, no Docker)

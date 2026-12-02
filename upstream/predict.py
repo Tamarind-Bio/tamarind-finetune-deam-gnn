@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Vendored from Shafayat115/Deam_GNN (Apache-2.0; licence in LICENSE.md) as a Tamarind-patched copy; unchanged here.
+# Vendored from Shafayat115/Deam_GNN (Apache-2.0; licence in LICENSE.md) as a Tamarind-patched copy. One change, marked
+# `tamarind-finetune-deam-gnn`: --sites all resolves each row on its chain alone (see predict_gnn).
 """Score asparagine deamidation sites from a bundle written by either training arm.
 
 This is the `deam-gnn-inference` half of the pair. The finetune job trains on a
@@ -251,14 +252,13 @@ def predict_gnn(bundle, df, args):
     work = df.copy()
     work["Sequence"] = work.apply(declared_sequence, axis=1)
     work["_infer_label"] = 0
-    if args.sites == "all" and "ResNum" not in work.columns:
-        # the loader needs SOME site to validate against; the first ASN is only a
-        # placeholder here and the real per-site scoring happens below
-        work["ResNum"] = work["Sequence"].map(
-            lambda s: (s.find("N") + 1) if "N" in s else 1)
-
+    # tamarind-finetune-deam-gnn: the loader gates a row on its site being modelled and drops the whole row when it is not. That is
+    # right for --sites csv (the row's own ResNum is the one site to score) and wrong for --sites all, where a placeholder (the
+    # first asparagine, or the CSV's ResNum) that the structure lacks would drop every OTHER asparagine of the molecule with it.
+    # So --sites all resolves the chain alone (site_col=None) and the loop below skips each unmodelled position on its own.
     data, missing = D.process_seq_structure_data_deamid(
         work, args.structure_dir, label_col="_infer_label",
+        site_col="ResNum" if args.sites == "csv" else None,
         on_ambiguous=args.on_ambiguous)
 
     if not data:

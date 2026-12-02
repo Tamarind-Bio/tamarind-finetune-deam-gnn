@@ -1,5 +1,7 @@
 # Vendored from Shafayat115/Deam_GNN (Apache-2.0; licence in LICENSE.md) as a Tamarind-patched copy.
-# Changes for Tamarind tracking only, each marked `# tamarind-hook`: calls into tm_hooks.py.
+# Changes for Tamarind tracking, each marked `# tamarind-hook`: calls into tm_hooks.py.
+# One other change, marked `tamarind-finetune-deam-gnn`: process_seq_structure_data_deamid(site_col=None) resolves the chain
+# without gating on a site (all-site scoring in predict.py); the default site_col="ResNum" behaves exactly as upstream.
 import os
 import argparse
 import numpy as np
@@ -132,6 +134,9 @@ def process_seq_structure_data_deamid(df, structure_dir=STRUCTURE_ROOT, label_co
     "refuse", because duplicate copies in the asymmetric unit are normal data and
     refusing would drop 2 of the 5 example structures. It is NOT the old
     `random.choice`: the same input always yields the same chain.
+
+    `site_col=None` resolves the chain only (tamarind-finetune-deam-gnn: all-site scoring, where
+    the rows have no site of their own to gate on; each site is checked where it is scored).
     """
     norm_structure_map = index_structure_dir(structure_dir)
 
@@ -194,23 +199,25 @@ def process_seq_structure_data_deamid(df, structure_dir=STRUCTURE_ROOT, label_co
             if res.get_full_id() in res_row
         }
 
-        site_declared = int(row[site_col]) - 1  # ResNum is 1-indexed into `declared`
-        site_index = declared_to_modelled.get(site_declared)
-        if site_index is None:
-            unresolved_site += 1
-            print(f"WARNING: {mol_norm} chain {chain_id} does not model site "
-                  f"{site_col}={row[site_col]}; dropping the row rather than scoring "
-                  f"a residue it has no coordinates for.")
-            missing_rows.append(idx)
-            continue
+        site_index = None  # tamarind-finetune-deam-gnn: stays None when site_col is None (chain resolution only)
+        if site_col is not None:
+            site_declared = int(row[site_col]) - 1  # ResNum is 1-indexed into `declared`
+            site_index = declared_to_modelled.get(site_declared)
+            if site_index is None:
+                unresolved_site += 1
+                print(f"WARNING: {mol_norm} chain {chain_id} does not model site "
+                      f"{site_col}={row[site_col]}; dropping the row rather than scoring "
+                      f"a residue it has no coordinates for.")
+                missing_rows.append(idx)
+                continue
 
-        # Not a drop: deamidation is a reaction OF asparagine, so a non-ASN site is
-        # a data problem worth reporting loudly. The shipped example.csv has a
-        # synthetic site column in which zero of five sites are asparagines.
-        if seq[site_index] != "N":
-            non_asn_site += 1
-            print(f"WARNING: {mol_norm} chain {chain_id} site {row[site_col]} is "
-                  f"'{seq[site_index]}', not an asparagine.")
+            # Not a drop: deamidation is a reaction OF asparagine, so a non-ASN site is
+            # a data problem worth reporting loudly. The shipped example.csv has a
+            # synthetic site column in which zero of five sites are asparagines.
+            if seq[site_index] != "N":
+                non_asn_site += 1
+                print(f"WARNING: {mol_norm} chain {chain_id} site {row[site_col]} is "
+                      f"'{seq[site_index]}', not an asparagine.")
 
         all_data.append({
             "seq": seq,
