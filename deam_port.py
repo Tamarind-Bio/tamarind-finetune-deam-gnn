@@ -335,6 +335,19 @@ def stage_structures(files: Iterable[Path], dest: Path, require: bool) -> dict[s
             )
         return {}
     dest.mkdir(parents=True)
+    placed: dict[str, str] = {}  # file name under dest -> where it came from
+
+    def claim(base: str, origin: str) -> None:
+        # The layout is flat, so the name alone decides where a file lands: two uploads with one name (batch1/m1.pdb and batch2/m1.pdb in a
+        # zip, or the same name in two uploaded files) would overwrite one another and the molecule would silently get one of the two. The
+        # built-in's shutil.move into the flat folder raised "Destination path ... already exists" on this; say which two files it is.
+        if base in placed:
+            raise InputError(
+                f"Two uploaded structure files would both be saved as '{base}': {placed[base]} and {origin}. Files are matched to molecules "
+                "by name alone, whatever folder they sit in, so each file name must be unique across the upload: rename one."
+            )
+        placed[base] = origin
+
     for path in files:
         if path.suffix.lower() == ".zip":
             with zipfile.ZipFile(path) as archive:
@@ -343,9 +356,11 @@ def stage_structures(files: Iterable[Path], dest: Path, require: bool) -> dict[s
                     # Flat layout by file name: a member path never decides where a file lands (no `..`, no absolute paths).
                     if member.is_dir() or not base or base.startswith(".") or not base.lower().endswith(STRUCTURE_EXTS):
                         continue
+                    claim(base, f"'{member.filename}' in {path.name}")
                     with archive.open(member) as src, open(dest / base, "wb") as out:
                         shutil.copyfileobj(src, out)
         elif path.suffix.lower() in STRUCTURE_EXTS:
+            claim(path.name, f"'{path}'")
             shutil.copyfile(path, dest / path.name)
     found = [f for f in os.listdir(dest) if f.lower().endswith(STRUCTURE_EXTS)]
     if not found:

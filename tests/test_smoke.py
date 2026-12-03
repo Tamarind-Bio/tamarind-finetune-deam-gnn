@@ -316,3 +316,19 @@ def test_input_checks_refuse_what_the_built_in_refuses(tmp_path):
     assert clash == {"m1": {"m1_a", "m1_b"}}
     with pytest.raises(dp.InputError, match="claimed by more than one"):
         dp.require_every_structure(one_molecule, clash)
+    # the layout is flat, so two uploads that flatten to one file name would overwrite one another: refused, naming both
+    twin = tmp_path / "twin.zip"
+    with zipfile.ZipFile(twin, "w") as archive:
+        archive.writestr("batch1/m1.pdb", _helix_pdb("ACDEFGH"))
+        archive.writestr("batch2/m1.pdb", _helix_pdb("ACDEFGHK"))
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "m1.pdb").write_text(_helix_pdb("ACDEFGH"))
+    for uploads, origins in [
+        ([twin], "'batch1/m1.pdb' in twin.zip and 'batch2/m1.pdb' in twin.zip"),
+        ([tmp_path / "a" / "m1.pdb", tmp_path / "b" / "m1.pdb"], f"'{tmp_path / 'a' / 'm1.pdb'}' and '{tmp_path / 'b' / 'm1.pdb'}'"),
+        ([tmp_path / "a" / "m1.pdb", pair, twin], f"'{tmp_path / 'a' / 'm1.pdb'}' and 'batch1/m1.pdb' in twin.zip"),
+    ]:
+        with pytest.raises(dp.InputError, match=r"would both be saved as 'm1\.pdb': " + origins.replace("(", r"\(").replace(")", r"\)")):
+            dp.stage_structures(uploads, tmp_path / "twins", require=True)
+    assert dp.stage_structures([tmp_path / "a" / "m1.pdb", pair], tmp_path / "twins", require=True)  # different names, same folder: fine

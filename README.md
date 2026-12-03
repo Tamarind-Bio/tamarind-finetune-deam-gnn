@@ -108,7 +108,10 @@ Changes the platform forces, that tracking needs, and the input checks, the chai
   value is refused (both trainers crash on it), and a `Sequence` that differs from the selected `ChainX_Seq` is used as given with a note
   in the log;
   (8) a sequence-only model ignores `structureFiles`, in training and in serving (it never reads one; the built-in staged any upload and
-  refused a partial or structure-free one even for it).
+  refused a partial or structure-free one even for it);
+  (9) two uploaded structure files that would be saved under one name (`batch1/m1.pdb` and `batch2/m1.pdb` in a zip, or the same name in
+  two uploads) are refused, naming both: the folder layout is flat, so one would overwrite the other and the molecule would get the
+  wrong coordinates (the built-in's move into the flat folder raised `Destination path ... already exists` on it).
 - One checkpoint at the end holds the bundle (`model.pt`) and `tamarind_sidecar.json`. The built-in's empty `results/` folder is not produced.
 - Column pickers become plain inputs; the structure upload is a list of `.cif`/`.pdb`/`.zip` (no folder upload).
 - `timeout_hours` is 16, the platform default the built-in ran under. T4 / 12 Gi as the built-in; the built-in's out-of-memory retry
