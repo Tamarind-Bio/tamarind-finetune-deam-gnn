@@ -1,7 +1,9 @@
 # Vendored from Shafayat115/Deam_GNN (Apache-2.0; licence in LICENSE.md) as a Tamarind-patched copy.
 # Changes for Tamarind tracking, each marked `# tamarind-hook`: calls into tm_hooks.py.
-# One other change, marked `tamarind-finetune-deam-gnn`: process_seq_structure_data_deamid(site_col=None) resolves the chain
-# without gating on a site (all-site scoring in predict.py); the default site_col="ResNum" behaves exactly as upstream.
+# Two other changes, marked `tamarind-finetune-deam-gnn`: process_seq_structure_data_deamid(site_col=None) resolves the chain
+# without gating on a site (all-site scoring in predict.py); the default site_col="ResNum" behaves exactly as upstream. And eval_model
+# ranks ROC AUC and AUPRC by the positive-class probability instead of the raw logit[1] (reporting only: training, loss, F1 and the
+# epoch picked are unchanged).
 import os
 import argparse
 import numpy as np
@@ -477,7 +479,9 @@ def eval_model(model, gnn_loader, mlp_dataset, device, loss_fn):
             all_preds.append(preds.cpu().numpy()[0])
             all_targets.append(target.cpu().numpy()[0])
             # For binary/multiclass, use the probability/logit for the positive class if output.shape[1] == 2, else as appropriate
-            all_logits.append(output.detach().cpu().numpy()[0, 1] if output.shape[1] > 1 else output.detach().cpu().numpy()[0, 0])
+            # tamarind-finetune-deam-gnn: the score is the positive-class softmax probability (what the sequence arm's ROC AUC and AUPRC
+            # use, and what predict.py reports), not the raw logit[1]: with two logits the ranking is set by logit[1] - logit[0].
+            all_logits.append(torch.softmax(output.detach(), dim=1).cpu().numpy()[0, 1] if output.shape[1] > 1 else output.detach().cpu().numpy()[0, 0])
     all_preds = np.array(all_preds)
     all_targets = np.array(all_targets)
     all_logits = np.array(all_logits)

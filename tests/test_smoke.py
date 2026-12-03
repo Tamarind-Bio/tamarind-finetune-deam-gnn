@@ -219,6 +219,38 @@ def test_structure_arm_refuses_when_structures_leave_a_fold_empty(env, monkeypat
     assert not (env / "run" / "checkpoints.jsonl").exists()
 
 
+def test_structure_arm_ranks_by_the_positive_class_probability(monkeypatch):
+    """eval_model's ROC AUC and AUPRC: with two logits the ranking is set by logit[1] - logit[0], not logit[1] alone."""
+    from types import SimpleNamespace
+
+    import torch
+    from sklearn.metrics import average_precision_score, roc_auc_score
+    from torch_geometric.data import Data
+
+    monkeypatch.syspath_prepend(str(ROOT / "upstream"))
+    monkeypatch.syspath_prepend(str(ROOT))
+    import Deamid_GNN as trainer
+
+    # logit[1] alone puts both positives (1.0, 0.5) below both negatives (3.0, 2.0); the probabilities rank them the other way round
+    logits, labels = [[5.0, 3.0], [0.0, 1.0], [-2.0, 0.5], [4.0, 2.0]], [0, 1, 1, 0]
+    calls = iter(logits)
+
+    class Model:
+        def eval(self):
+            return self
+
+        def __call__(self, batch, sample_indices, window_indices):
+            return torch.tensor([next(calls)])
+
+    examples = type("Examples", (), {"__len__": lambda self: 4, "__getitem__": lambda self, i: (i, [0], labels[i])})()
+    loader = SimpleNamespace(dataset=type("Graphs", (), {"__getitem__": lambda self, i: (Data(x=torch.zeros(1, 1)), 0)})())
+    _, _, stats = trainer.eval_model(Model(), loader, examples, torch.device("cpu"), torch.nn.CrossEntropyLoss())
+    probability = torch.softmax(torch.tensor(logits), dim=1)[:, 1].numpy()
+    assert stats["roc_auc"] == roc_auc_score(labels, probability) == 1.0
+    assert stats["auprc"] == average_precision_score(labels, probability) == 1.0
+    assert stats["acc"] == 1.0 and stats["f1"] == 1.0  # the argmax decisions (the objective's F1 among them) are untouched
+
+
 def test_input_checks_refuse_what_the_built_in_refuses(tmp_path):
     import pandas as pd
 

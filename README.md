@@ -111,7 +111,11 @@ Changes the platform forces, that tracking needs, and the input checks, the chai
   refused a partial or structure-free one even for it);
   (9) two uploaded structure files that would be saved under one name (`batch1/m1.pdb` and `batch2/m1.pdb` in a zip, or the same name in
   two uploads) are refused, naming both: the folder layout is flat, so one would overwrite the other and the molecule would get the
-  wrong coordinates (the built-in's move into the flat folder raised `Destination path ... already exists` on it).
+  wrong coordinates (the built-in's move into the flat folder raised `Destination path ... already exists` on it);
+  (10) the structure-aware model's `val/roc_auc`, `val/auprc` and `test/roc_auc`, `test/auprc` are computed from the positive-class
+  probability, as the sequence-only model's are; the built-in's structure trainer ranked by the raw positive-class logit, which with
+  two logits orders examples differently from the model's own decision, so these four numbers differ from the built-in's for the same
+  run. Training, the loss, F1, the epoch kept and the objective are unchanged.
 - One checkpoint at the end holds the bundle (`model.pt`) and `tamarind_sidecar.json`. The built-in's empty `results/` folder is not produced.
 - Column pickers become plain inputs; the structure upload is a list of `.cif`/`.pdb`/`.zip` (no folder upload).
 - `timeout_hours` is 16, the platform default the built-in ran under. T4 / 12 Gi as the built-in; the built-in's out-of-memory retry
@@ -130,6 +134,10 @@ Changes the platform forces, that tracking needs, and the input checks, the chai
   shipped example data has none at its sites), so the check cannot require an asparagine.
 - A MolName pairs with a structure by its key (everything from the first underscore on and every hyphen dropped), so one structure
   serves all variants of a parent; the matching rule is the built-in's (`normalize_name`) and is unchanged, only a clash is refused.
+- The structure graph is built with `top_k=20` and `kNN_radius=-1`, neither of which the form exposes (the built-in passes neither). The
+  loader reads the negative radius literally (no distance is at most -1), so every node keeps only its nearest neighbour, about 1.3
+  edges per node once the graph is made undirected, not 20 (measured on a 30-residue helix: 40 directed edges; radius 8 gives 220).
+  `ProteinGraphDataset_v2` is identical to upstream's, and the bundle records `kNN_radius=-1`, so training and serving agree. Kept.
 - The fold column is used as given: both trainers split the rows by cluster id, row by row, and nothing checks that one molecule's
   sites share an id. Upstream's own `Data_Split.py` assigns ids by the local window sequence around each site (rows with the same
   window go to one fold), so sites of one molecule with different windows land in different folds in the data it produces, and the
