@@ -85,15 +85,17 @@ def validate_training_csv(df: pd.DataFrame, cutoff: str, arm: str) -> tuple[str,
     # ResNum is the 1-based position of the site in the row's own sequence. The trainers do `int(ResNum) - 1` and use it as a window
     # centre: 0, a negative or a too-large number lands on a special or padding token (sequence model) or drops the row after the job
     # has started (structure model), a fraction is truncated, a blank crashes. None of them is a site, so none gets that far.
+    check_sequence_column(df)
     resnum, whole = res_num_values(df)
-    lengths = df.apply(lambda row: len(str(row[f"Chain{str(row['Chain']).strip()}_Seq"]).strip()), axis=1)
+    lengths = declared_lengths(df)
     bad_site = ~(whole & (resnum >= 1) & (resnum <= lengths))
     if bad_site.any():
         first = bad_site.idxmax()
         raise InputError(
             f"{int(bad_site.sum())} row(s) have a ResNum that is not a position in their sequence: CSV line {first + 2} has "
             f"ResNum={df.at[first, 'ResNum']!r} for a sequence of {lengths[first]} residues. ResNum is the 1-based position of the "
-            "asparagine in the sequence column that Chain selects: a whole number from 1 to the sequence length."
+            "asparagine in the row's sequence (the 'Sequence' column when the CSV has one, otherwise the ChainX_Seq column that Chain "
+            "selects): a whole number from 1 to the sequence length."
         )
     is_test = pd.to_numeric(df["is_test"], errors="coerce")
     if is_test.isna().any() or not is_test.isin([0, 1]).all():
@@ -116,6 +118,50 @@ def validate_training_csv(df: pd.DataFrame, cutoff: str, arm: str) -> tuple[str,
         folds.discard(-1)
     check_folds(labels, clusters, train, folds, cluster_col, label_col)
     return label_col, cluster_col
+
+
+def declared_sequences(df: pd.DataFrame) -> pd.Series:
+    """The sequence of each row as the trainers and predict.py read it: the `Sequence` column when the CSV has one, else the
+    Chain<slot>_Seq column that Chain selects (LM_GNN_utils.io_contract.ensure_sequence_column honours an existing column and builds
+    the other only when it is absent; Deam_GNN's own Data_Split.py writes one). Every length the checks below use comes from here, so
+    they measure the sequence the trainers will use, not the column the built-in's CSV check looked at."""
+    if "Sequence" in df.columns:
+        return df["Sequence"]
+    return df.apply(lambda row: row[f"Chain{str(row['Chain']).strip()}_Seq"], axis=1)
+
+
+def declared_lengths(df: pd.DataFrame) -> pd.Series:
+    return declared_sequences(df).map(lambda seq: len(str(seq).strip()))
+
+
+def check_sequence_column(df: pd.DataFrame) -> None:
+    """A `Sequence` column replaces Chain<slot>_Seq for the trainers, and both call len() on every value: a blank one crashes them
+    (TypeError: object of type 'float' has no len()) after the job has started."""
+    if "Sequence" not in df.columns:
+        return
+    blank = df["Sequence"].map(lambda seq: not isinstance(seq, str) or not seq.strip())
+    if blank.any():
+        raise InputError(
+            f"{int(blank.sum())} row(s) have no sequence in the 'Sequence' column, first at CSV line {int(blank.idxmax()) + 2}. The "
+            "trainers read 'Sequence' instead of the ChainX_Seq column that Chain selects whenever the CSV has that column: fill it "
+            "for every row or remove the column."
+        )
+
+
+def sequence_override_note(df: pd.DataFrame) -> str:
+    """Empty when the CSV has no `Sequence` column or it agrees with the selected Chain<slot>_Seq; else a note that it is the one used.
+    Not an error: the built-in reads `Sequence` too, and upstream's io_contract honours it on purpose, so a differing one is
+    taken as intended, and said so in the log rather than silently."""
+    if "Sequence" not in df.columns:
+        return ""
+    chosen = df.apply(lambda row: str(row[f"Chain{str(row['Chain']).strip()}_Seq"]).strip(), axis=1)
+    differs = declared_sequences(df).map(lambda seq: str(seq).strip()).ne(chosen) & df["Sequence"].map(lambda seq: isinstance(seq, str) and bool(seq.strip()))
+    if not differs.any():
+        return ""
+    return (
+        f"note: {int(differs.sum())} row(s) have a 'Sequence' that differs from the ChainX_Seq column Chain selects (first at CSV line "
+        f"{int(differs.idxmax()) + 2}); the 'Sequence' column is the one used, and ResNum is a position in it."
+    )
 
 
 def res_num_values(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
@@ -241,7 +287,7 @@ def check_resolved_rows(df: pd.DataFrame, cutoff: str, arm: str, resolved: Mappi
     check_folds(labels, clusters, train, folds, cluster_col, label_col, usable=usable, dropped=dropped)
     # The trainer sizes every fold at the longest declared sequence of the training rows, and the retrain and test evaluation at the
     # longest of all rows (Deamid_GNN.py: max_len = max(len(Sequence)) over train_df + val_df, then over all_train_df + test_df).
-    declared = df.apply(lambda row: len(str(row[f"Chain{str(row['Chain']).strip()}_Seq"]).strip()), axis=1)
+    declared = declared_lengths(df)
     longest_train, longest_all = int(declared[train].max()), int(declared.max())
     require_chains_fit(
         ((f"{df.at[i, 'MolName']} (CSV line {int(i) + 2})", length, longest_train if train[i] else longest_all) for i, length in resolved.items()),

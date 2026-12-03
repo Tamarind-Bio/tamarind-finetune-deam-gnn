@@ -92,11 +92,13 @@ def main() -> None:
         raise dp.InputError("no training CSV: set the csvFile input")
     df = pd.read_csv(csv_file)
     label_col, cluster_col = dp.validate_training_csv(df, cutoff, arm)
+    if note := dp.sequence_override_note(df):
+        print(note, flush=True)
 
     work = Path(tempfile.mkdtemp(prefix="deam-gnn-work-"))
     structure_dir = work / "structures"
-    have = dp.stage_structures(_structure_inputs(), structure_dir, require=arm == "structure-gnn")
-    if arm == "structure-gnn":
+    if arm == "structure-gnn":  # the sequence-only model never reads a structure: an upload for it is ignored, not staged or checked
+        have = dp.stage_structures(_structure_inputs(), structure_dir, require=True)
         dp.require_every_structure(df, have)
         # The trainer then drops every row whose chain or site its structure lacks, after validate_training_csv has passed on the
         # whole CSV: resolve the rows the way it will and refuse here if that leaves a fold, a fold's training rows or the held-out

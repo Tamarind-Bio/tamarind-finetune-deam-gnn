@@ -24,6 +24,7 @@ per `MolName`, named after it, or a zip of them). The CSV has one row per aspara
 | `Rate_cut_2` or `Rate_cut_5` | the 0/1 label (both classes must occur among the training rows) |
 | `win_1_cut_2_ClusterID` or `win_1_cut_5_ClusterID` | the cross-validation fold (at least two); rows with one id are held out together. Used as given: see the known defects about molecules whose sites have different ids |
 | `is_test` | 1 marks held-out test rows (at least one); 0 trains |
+| `Sequence` (optional) | when present, the trainers and the predictor read it instead of `ChainX_Seq` (upstream's `Data_Split.py` writes one equal to the selected chain's sequence); `ResNum` is then a position in it, and every value must be filled |
 
 `labelColumn` picks which `Rate_cut_<n>` and `win_1_cut_<n>_ClusterID` pair is used. Every check of the built-in tool is kept and
 refuses with a message before any GPU time is spent (columns, 0/1 labels, folds that have training rows, a structure for every
@@ -100,7 +101,14 @@ Changes the platform forces, that tracking needs, and the input checks, the chai
   builds the graph from every modelled residue, so the built-in crashed on a size mismatch (GVP) or an edge index out of range (GAT, GIN);
   (6) with `sites=csv`, a `ResNum` that is not a whole number is refused (the built-in truncated 2.9 to residue 2 and crashed on text,
   inside the scoring step). A whole number outside the sequence is still skipped with a warning, and a blank one is not scored (a
-  note is printed), as in the built-in.
+  note is printed), as in the built-in;
+  (7) when the CSV has a `Sequence` column the trainers read it instead of `ChainX_Seq` (upstream's own contract, kept): `ResNum` and the
+  chain-length limit are now measured against that column (the built-in's check measured `ChainX_Seq`, so a shorter `Sequence` let a
+  `ResNum` past its end train silently on a padding token in the sequence model and drop every row in the structure model), a blank
+  value is refused (both trainers crash on it), and a `Sequence` that differs from the selected `ChainX_Seq` is used as given with a note
+  in the log;
+  (8) a sequence-only model ignores `structureFiles`, in training and in serving (it never reads one; the built-in staged any upload and
+  refused a partial or structure-free one even for it).
 - One checkpoint at the end holds the bundle (`model.pt`) and `tamarind_sidecar.json`. The built-in's empty `results/` folder is not produced.
 - Column pickers become plain inputs; the structure upload is a list of `.cif`/`.pdb`/`.zip` (no folder upload).
 - `timeout_hours` is 16, the platform default the built-in ran under. T4 / 12 Gi as the built-in; the built-in's out-of-memory retry
@@ -113,6 +121,8 @@ Changes the platform forces, that tracking needs, and the input checks, the chai
 - The shipped model is never validated (the retrain has no validation set), and the bundle is written before the test evaluation.
 - Epochs restart at 1 in every fold, and the number of retrain epochs is the rounded mean of the folds' best epochs.
 - `Deamid_GNN.py` ends with a large commented-out block.
+- A `Sequence` column that differs from the selected `ChainX_Seq` is used as given, not refused or replaced: the built-in's trainers read
+  it the same way and upstream's `io_contract` honours a supplied column on purpose (a note is printed).
 - A `ResNum` that is an in-range residue but not an asparagine is accepted: upstream keeps such rows with a printed warning (the
   shipped example data has none at its sites), so the check cannot require an asparagine.
 - A MolName pairs with a structure by its key (everything from the first underscore on and every hyphen dropped), so one structure

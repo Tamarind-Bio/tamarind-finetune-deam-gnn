@@ -67,6 +67,8 @@ class DeamGnnModel:
 
         df = pd.read_csv(csv_path)
         dp.check_sequences(df)
+        if note := dp.sequence_override_note(df):
+            print(note, flush=True)
         if sites == "csv":
             if "ResNum" not in df.columns:
                 raise dp.InputError("Scoring only the CSV's own sites needs a ResNum column. Choose 'Every asparagine' or add ResNum.")
@@ -77,11 +79,13 @@ class DeamGnnModel:
         with tempfile.TemporaryDirectory(prefix="deam-gnn-predict-") as tmp:
             work = Path(tmp)
             structure_dir = work / "structures"
-            have = dp.stage_structures(dp.file_paths(field("structureFiles")), structure_dir, require=False)
-            if have:
+            if self.arm == "gnn":
+                have = dp.stage_structures(dp.file_paths(field("structureFiles")), structure_dir, require=False)
+                if not have:
+                    raise dp.InputError("This model is the structure-aware one, so it needs structures: upload one structure per MolName in your CSV.")
                 dp.require_every_structure(df, have)
-            if self.arm == "gnn" and not have:
-                raise dp.InputError("This model is the structure-aware one, so it needs structures: upload one structure per MolName in your CSV.")
+            # A sequence-only model never reads a structure (predict.py is not handed the directory): an upload for it, however partial
+            # or stale, is ignored instead of being staged and checked against the CSV.
             out_csv = work / "deam_gnn_predictions.csv"
             cmd = [sys.executable, str(dp.UPSTREAM / "predict.py"), "--model", str(self.bundle_file), "--data_file", str(csv_path),
                    "--out", str(out_csv), "--sites", sites]

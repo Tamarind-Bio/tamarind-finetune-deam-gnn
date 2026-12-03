@@ -130,10 +130,10 @@ def _train_and_serve(env, monkeypatch, model_type: str, extra: dict[str, str]):
         scoring = env / "scoring.csv"
         scoring.write_text("MolName,Chain,ChainA_Seq\n" + "".join(f"{name},A,{seq}\n" for name, seq in _sequences().items()))
         cases.append(("all", scoring, _structures_zip(env / "trimmed.zip", {"m1": (1, 2, 3, 4, 5)}), 3 * len(MOLECULES) - 1))
-    def predict(sites, table, structures, preds):
+    def predict(sites, table, structures, preds, always=False):
         cmd = [sys.executable, "-m", "tamarind.finetune", "predict", "--predictor", "predictor.py:DeamGnnModel", "--weights", str(weights),
                "--input", f"csvFile={table}", "--input", f"sites={sites}", "--out", str(preds)]
-        if model_type == "structure-gnn":
+        if always or model_type == "structure-gnn":
             cmd += ["--input", f"structureFiles={structures}"]
         return subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, check=False)
 
@@ -164,6 +164,17 @@ def _train_and_serve(env, monkeypatch, model_type: str, extra: dict[str, str]):
         done = predict("all", longer, env / "longer.zip", env / "preds_longer.csv")
         assert done.returncode != 0 and "long1 (chain A) has 45 residues (limit 30)" in done.stdout + done.stderr, done.stdout[-1500:] + done.stderr[-1500:]
 
+    if model_type != "structure-gnn":
+        # A sequence-only model never reads a structure, so an upload for it is ignored: one that covers m1 only (a partial upload the
+        # structure-aware model would refuse) and one with no structure in it at all both score every asparagine as without it.
+        for name, members in {"partial": {"m1.pdb": _helix_pdb(_sequences()["m1"]), "notes.txt": "not a structure"}, "junk": {"notes.txt": "x"}}.items():
+            with zipfile.ZipFile(env / f"{name}.zip", "w") as archive:
+                for member, text in members.items():
+                    archive.writestr(member, text)
+            done = predict("all", env / "train.csv", env / f"{name}.zip", env / f"preds_{name}.csv", always=True)
+            assert done.returncode == 0, name + done.stdout[-1500:] + done.stderr[-1500:]
+            assert len(list(csv.DictReader((env / f"preds_{name}.csv").open()))) == 3 * 3 * len(MOLECULES), name
+
     check = subprocess.run(
         [sys.executable, "dev/check_conformance.py", str(run_dir), "--objective", "cv/val_f1_mean:max", "--require-file", "tamarind_sidecar.json",
          "--require-file", "model.pt", "--source", "train.py", "predictor.py", "--predictions", str(out[0]),
@@ -178,12 +189,18 @@ def test_structure_aware_arm(env, monkeypatch):
 
 
 def test_sequence_only_arm_mlp(env, monkeypatch):
+    import pandas as pd
+
     monkeypatch.delenv("structureFiles")
+    train_csv = env / "train.csv"  # a `Sequence` column equal to the selected chain's sequence, as upstream's Data_Split.py writes it
+    pd.read_csv(train_csv).assign(Sequence=lambda frame: frame["ChainA_Seq"]).to_csv(train_csv, index=False)
     _train_and_serve(env, monkeypatch, "sequence-esm", {"classifier": "mlp"})
 
 
 def test_sequence_only_arm_xgboost(env, monkeypatch):
-    monkeypatch.delenv("structureFiles")
+    with zipfile.ZipFile(env / "no_structures.zip", "w") as archive:  # ignored by a sequence-only run, not "No .cif or .pdb structures found"
+        archive.writestr("notes.txt", "not a structure")
+    monkeypatch.setenv("structureFiles", str(env / "no_structures.zip"))
     _train_and_serve(env, monkeypatch, "sequence-esm", {"classifier": "xgboost", "epochs": "3"})
 
 
@@ -257,6 +274,21 @@ def test_input_checks_refuse_what_the_built_in_refuses(tmp_path):
         with pytest.raises(dp.InputError, match=message):
             dp.check_resolved_rows(frame, "2", "structure-gnn", resolved)
     dp.check_resolved_rows(longer_test_sequence, "2", "structure-gnn", {**every, 18: 35})
+    # a `Sequence` column is what the trainers read instead of ChainX_Seq (Data_Split.py writes one): ResNum and the length limit are
+    # measured against it, and a blank value crashes both trainers
+    with_sequence = good.assign(Sequence=good["ChainA_Seq"])
+    assert dp.validate_training_csv(with_sequence, "2", "structure-gnn") == ("Rate_cut_2", "win_1_cut_2_ClusterID")
+    assert dp.sequence_override_note(good) == dp.sequence_override_note(with_sequence) == ""
+    with pytest.raises(dp.InputError, match="not a position in their sequence"):  # ResNum 13 and 22 lie past the end of 12 residues
+        dp.validate_training_csv(good.assign(Sequence=good["ChainA_Seq"].str[:12]), "2", "structure-gnn")
+    for blank in (float("nan"), "  "):
+        with pytest.raises(dp.InputError, match="no sequence in the 'Sequence' column, first at CSV line 2"):
+            dp.validate_training_csv(good.assign(Sequence=blank), "2", "structure-gnn")
+    shorter = good.assign(Sequence=good["ChainA_Seq"].str[:25])  # ResNum 22 is still inside it
+    dp.validate_training_csv(shorter, "2", "structure-gnn")
+    assert "24 row(s) have a 'Sequence' that differs" in dp.sequence_override_note(shorter)
+    with pytest.raises(dp.InputError, match=r"m1 \(CSV line 2\) has 30 residues \(limit 25\)"):
+        dp.check_resolved_rows(shorter, "2", "structure-gnn", every)
     one_molecule = good[good["MolName"] == "m1"]
     for have, frame, message in [
         ({"m1": {"m1"}}, good, "No structure was uploaded"),
