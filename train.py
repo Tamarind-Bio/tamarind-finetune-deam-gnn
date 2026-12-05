@@ -112,6 +112,9 @@ def main() -> None:
     train_dir = work / "deam_gnn_train"
     train_dir.mkdir()
     summary_file = work / "tm_summary.json"
+    # Both arms start from this backbone, hard-coded upstream and the only weights the image bakes; the graph network
+    # the structure-aware arm puts on top is trained from scratch, so `gnnArchitecture` is not a base model of its own.
+    tm.base_model("facebook/esm2_t6_8M_UR50D")
     cmd, pattern = dp.build_train_command(sys.executable, arm, hp, cutoff, input_csv, structure_dir, train_dir)
     print("+ " + " ".join(cmd), flush=True)
     proc = subprocess.run(cmd, cwd=str(dp.UPSTREAM), env=dp.trainer_env({"DEAM_GNN_SUMMARY": str(summary_file)}), check=False)
