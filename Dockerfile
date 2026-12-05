@@ -21,7 +21,7 @@ ENV PATH=/opt/miniforge3/envs/Ab_dev/bin:$PATH
 
 # The SDK from a pinned commit of the public repo (PyPI 0.7.1 lacks tm.log_dataset and @tm.splitter), into the same environment.
 RUN pip install --no-cache-dir \
-    https://github.com/Tamarind-Bio/tamarind-cli/archive/23aa8b33d5e0af24c53518a4eb9739329696eecf.tar.gz
+    https://github.com/Tamarind-Bio/tamarind-cli/archive/c8aca7ebf7a488032334caa7f3eb719caeb75183.tar.gz
 
 # torch-scatter / torch-cluster ABI gate: a mismatch imports, prints "undefined symbol ... Disabling its usage" and falls back to a
 # stub, which would make the graph network return degenerate output without an error. Fail the build on that.
