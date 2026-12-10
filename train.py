@@ -64,9 +64,11 @@ def _structure_inputs() -> list[Path]:
         "epochs": tm.Int(20, 1, 200, description="Training epochs per cross-validation fold (the final model is retrained for the mean best epoch count)."),
         "learningRate": tm.Float(1e-4, 1e-6, 1e-2, description="Optimizer learning rate (AdamW)."),
         "windowSize": tm.Int(1, 1, 5, description="How many residues around each asparagine feed the classifier. 1 uses the site alone."),
-        "gnnArchitecture": tm.Choice("GVP", ["GVP", "GAT", "GIN"], description="Graph neural network over the structure (structure-aware model only)."),
+        "gnnArchitecture": tm.Choice("GVP", ["GVP", "GAT", "GIN"], description="Graph neural network over the structure (structure-aware model only).",
+                                     conditionals=[{"otherSettingName": "modelType", "checkType": "equals", "otherSettingValue": "structure-gnn"}]),
         "classifier": tm.Choice("mlp", ["mlp", "xgboost"], description="Head trained on the ESM2 embeddings (sequence-only model only). "
-                                "With xgboost, epochs is the number of boosting rounds."),
+                                "With xgboost, epochs is the number of boosting rounds.",
+                                conditionals=[{"otherSettingName": "modelType", "checkType": "equals", "otherSettingValue": "sequence-esm"}]),
     },
     objective=("cv/val_f1_mean", "max"),
     artifact="model",
